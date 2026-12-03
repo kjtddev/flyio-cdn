@@ -60,6 +60,7 @@ type NodeInfo struct {
 	EdgeCity       string
 	MachineID      string
 	MachineVersion string
+	MemoryMB       string
 	ClientIP       string
 	ClientGeo      string
 	ClientASN      string
@@ -403,31 +404,5 @@ func main() {
 			EdgeCity:       cityFor(edgeReg),
 			MachineID:      envOr("FLY_MACHINE_ID", "local-dev"),
 			MachineVersion: ver,
-			ClientIP:       clientIP,
-			ClientGeo:      clientGeo,
-			ClientASN:      clientASN,
-			Protocol:       strings.ToUpper(envOr("X-Forwarded-Proto", r.Header.Get("X-Forwarded-Proto"))),
-			Via:            r.Header.Get("Via"),
-			Hostname:       host,
-			Arch:           runtime.GOARCH,
-			Uptime:         time.Since(startTime).Truncate(time.Second).String(),
-			Timestamp:      time.Now().UTC().Format(time.RFC3339),
-			IsEdgeRouted:   edgeReg != serverReg,
-		}
-		if data.Protocol == "" {
-			data.Protocol = "HTTP/1.1"
-		}
-		if data.Via == "" {
-			data.Via = "direct"
-		}
-
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if err := tmpl.Execute(w, data); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	})
-
-	port := envOr("PORT", "8080")
-	log.Printf("Listening on :%s", port)
-	log.Fatal(http.ListenAndServe(":"+port, nil))
-}
+			MemoryMB:       envOr("FLY_VM_MEMORY_MB", "256"),
+			ClientIP:
