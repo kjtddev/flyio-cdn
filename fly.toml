@@ -1,4 +1,4 @@
-app = "your-unique-edge-app-name"
+app = "kjtdnet-flyio-cdn"
 primary_region = "ewr"
 
 [build]
