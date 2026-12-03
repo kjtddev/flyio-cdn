@@ -10,14 +10,64 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
 var startTime = time.Now().UTC()
 
 var httpClient = &http.Client{
-	Timeout: 2500 * time.Millisecond,
+	Timeout: 5 * time.Second,
 }
+
+const geoCacheTTL = 1 * time.Hour
+
+type geoCacheEntry struct {
+	geo       string
+	asn       string
+	expiresAt time.Time
+}
+
+type geoCache struct {
+	mu      sync.RWMutex
+	entries map[string]geoCacheEntry
+}
+
+func newGeoCache() *geoCache {
+	return &geoCache{
+		entries: make(map[string]geoCacheEntry),
+	}
+}
+
+func (c *geoCache) get(ip string) (string, string, bool) {
+	c.mu.RLock()
+	entry, ok := c.entries[ip]
+	c.mu.RUnlock()
+	if !ok {
+		return "", "", false
+	}
+	if time.Now().After(entry.expiresAt) {
+		c.mu.Lock()
+		if cur, exists := c.entries[ip]; exists && time.Now().After(cur.expiresAt) {
+			delete(c.entries, ip)
+		}
+		c.mu.Unlock()
+		return "", "", false
+	}
+	return entry.geo, entry.asn, true
+}
+
+func (c *geoCache) set(ip, geo, asn string) {
+	c.mu.Lock()
+	c.entries[ip] = geoCacheEntry{
+		geo:       geo,
+		asn:       asn,
+		expiresAt: time.Now().Add(geoCacheTTL),
+	}
+	c.mu.Unlock()
+}
+
+var lookupCache = newGeoCache()
 
 var regionNames = map[string]string{
 	"ams": "Amsterdam, Netherlands",
@@ -52,6 +102,16 @@ type ipWhoResponse struct {
 	} `json:"connection"`
 }
 
+type ipAPICoResponse struct {
+	Error   bool   `json:"error"`
+	Reason  string `json:"reason"`
+	City    string `json:"city"`
+	Region  string `json:"region"`
+	Country string `json:"country_name"`
+	ASN     string `json:"asn"`
+	Org     string `json:"org"`
+}
+
 type NodeInfo struct {
 	AppName        string
 	ServerRegion   string
@@ -64,8 +124,6 @@ type NodeInfo struct {
 	ClientIP       string
 	ClientGeo      string
 	ClientASN      string
-	Protocol       string
-	Via            string
 	Hostname       string
 	Arch           string
 	Uptime         string
@@ -265,10 +323,6 @@ const cardHTML = `<!DOCTYPE html>
         <div class="value">{{.ClientASN}}</div>
       </div>
       <div class="item">
-        <div class="label">Proxy Protocol / Via</div>
-        <div class="value">{{.Protocol}} · {{.Via}}</div>
-      </div>
-      <div class="item">
         <div class="label">Machine Version / Uptime</div>
         <div class="value">{{.MachineVersion}} · {{.Uptime}}</div>
       </div>
@@ -315,65 +369,147 @@ func extractClientIP(r *http.Request) string {
 	return strings.Trim(raw, "[]")
 }
 
+func formatGeo(city, region, country string) string {
+	parts := []string{}
+	if strings.TrimSpace(city) != "" {
+		parts = append(parts, strings.TrimSpace(city))
+	}
+	if strings.TrimSpace(region) != "" {
+		parts = append(parts, strings.TrimSpace(region))
+	}
+	if strings.TrimSpace(country) != "" {
+		parts = append(parts, strings.TrimSpace(country))
+	}
+	if len(parts) == 0 {
+		return "Unknown"
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatASN(asnNum int, org, isp string) string {
+	if asnNum <= 0 {
+		return "N/A"
+	}
+	label := strings.TrimSpace(org)
+	if label == "" {
+		label = strings.TrimSpace(isp)
+	}
+	if label != "" {
+		return fmt.Sprintf("AS%d (%s)", asnNum, label)
+	}
+	return fmt.Sprintf("AS%d", asnNum)
+}
+
+func lookupViaIPWho(ipStr string) (geo string, asn string, err error) {
+	url := "https://ipwho.is/" + ipStr
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return "", "", fmt.Errorf("build ipwho.is request: %w", err)
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("ipwho.is request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("ipwho.is unexpected HTTP status %d", resp.StatusCode)
+	}
+
+	var payload ipWhoResponse
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", "", fmt.Errorf("decode ipwho.is JSON: %w", err)
+	}
+	if !payload.Success {
+		msg := strings.TrimSpace(payload.Message)
+		if msg == "" {
+			msg = "success=false"
+		}
+		return "", "", fmt.Errorf("ipwho.is lookup unsuccessful: %s", msg)
+	}
+
+	geo = formatGeo(payload.City, payload.Region, payload.Country)
+	asn = formatASN(payload.ASN.ASN, payload.ASN.Org, payload.ASN.ISP)
+	return geo, asn, nil
+}
+
+func lookupViaIPAPICo(ipStr string) (geo string, asn string, err error) {
+	url := fmt.Sprintf("https://ipapi.co/%s/json/", ipStr)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return "", "", fmt.Errorf("build ipapi.co request: %w", err)
+	}
+	req.Header.Set("User-Agent", "kjtdnet-flyio-cdn/1.0")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("ipapi.co request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("ipapi.co unexpected HTTP status %d", resp.StatusCode)
+	}
+
+	var payload ipAPICoResponse
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", "", fmt.Errorf("decode ipapi.co JSON: %w", err)
+	}
+	if payload.Error {
+		reason := strings.TrimSpace(payload.Reason)
+		if reason == "" {
+			reason = "error=true"
+		}
+		return "", "", fmt.Errorf("ipapi.co lookup error: %s", reason)
+	}
+
+	geo = formatGeo(payload.City, payload.Region, payload.Country)
+	asnStr := strings.TrimSpace(payload.ASN)
+	orgStr := strings.TrimSpace(payload.Org)
+	if asnStr != "" && orgStr != "" {
+		asn = fmt.Sprintf("%s (%s)", asnStr, orgStr)
+	} else if asnStr != "" {
+		asn = asnStr
+	} else if orgStr != "" {
+		asn = orgStr
+	} else {
+		asn = "N/A"
+	}
+
+	return geo, asn, nil
+}
+
 func lookupGeoAndASN(ipStr string) (geo string, asn string) {
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
+		log.Printf("geo lookup skipped: invalid IP %q", ipStr)
 		return "Unknown", "N/A"
 	}
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return "Local / Private Network", "N/A"
 	}
 
-	req, err := http.NewRequest(http.MethodGet, "https://ipwho.is/"+ip.String(), nil)
+	normalizedIP := ip.String()
+	if cachedGeo, cachedASN, ok := lookupCache.get(normalizedIP); ok {
+		return cachedGeo, cachedASN
+	}
+
+	geo, asn, err := lookupViaIPWho(normalizedIP)
 	if err != nil {
-		return "Lookup Error", "N/A"
-	}
+		log.Printf("primary geo lookup failed for %s: %v", normalizedIP, err)
 
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return "Lookup Unavailable", "N/A"
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Sprintf("HTTP %d", resp.StatusCode), "N/A"
-	}
-
-	var payload ipWhoResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || !payload.Success {
-		return "Unavailable", "N/A"
-	}
-
-	parts := []string{}
-	if payload.City != "" {
-		parts = append(parts, payload.City)
-	}
-	if payload.Region != "" {
-		parts = append(parts, payload.Region)
-	}
-	if payload.Country != "" {
-		parts = append(parts, payload.Country)
-	}
-	if len(parts) == 0 {
-		geo = "Unknown"
-	} else {
-		geo = strings.Join(parts, ", ")
-	}
-
-	if payload.ASN.ASN > 0 {
-		org := strings.TrimSpace(payload.ASN.Org)
-		if org == "" {
-			org = strings.TrimSpace(payload.ASN.ISP)
+		fallbackGeo, fallbackASN, fbErr := lookupViaIPAPICo(normalizedIP)
+		if fbErr != nil {
+			log.Printf("fallback geo lookup failed for %s: %v", normalizedIP, fbErr)
+			return "Lookup Unavailable", "N/A"
 		}
-		if org != "" {
-			asn = fmt.Sprintf("AS%d (%s)", payload.ASN.ASN, org)
-		} else {
-			asn = fmt.Sprintf("AS%d", payload.ASN.ASN)
-		}
-	} else {
-		asn = "N/A"
+
+		lookupCache.set(normalizedIP, fallbackGeo, fallbackASN)
+		return fallbackGeo, fallbackASN
 	}
 
+	lookupCache.set(normalizedIP, geo, asn)
 	return geo, asn
 }
 
@@ -408,19 +544,11 @@ func main() {
 			ClientIP:       clientIP,
 			ClientGeo:      clientGeo,
 			ClientASN:      clientASN,
-			Protocol:       strings.ToUpper(envOr("X-Forwarded-Proto", r.Header.Get("X-Forwarded-Proto"))),
-			Via:            r.Header.Get("Via"),
 			Hostname:       host,
 			Arch:           runtime.GOARCH,
 			Uptime:         time.Since(startTime).Truncate(time.Second).String(),
 			Timestamp:      time.Now().UTC().Format(time.RFC3339),
 			IsEdgeRouted:   edgeReg != serverReg,
-		}
-		if data.Protocol == "" {
-			data.Protocol = "HTTP/1.1"
-		}
-		if data.Via == "" {
-			data.Via = "direct"
 		}
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
