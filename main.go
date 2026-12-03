@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"html/template"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"runtime"
@@ -11,6 +14,10 @@ import (
 )
 
 var startTime = time.Now().UTC()
+
+var httpClient = &http.Client{
+	Timeout: 2500 * time.Millisecond,
+}
 
 var regionNames = map[string]string{
 	"ams": "Amsterdam, Netherlands",
@@ -32,6 +39,19 @@ var regionNames = map[string]string{
 	"yyz": "Toronto, Canada",
 }
 
+type ipWhoResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+	City    string `json:"city"`
+	Region  string `json:"region"`
+	Country string `json:"country"`
+	ASN     struct {
+		ASN int    `json:"asn"`
+		Org string `json:"org"`
+		ISP string `json:"isp"`
+	} `json:"connection"`
+}
+
 type NodeInfo struct {
 	AppName        string
 	ServerRegion   string
@@ -40,10 +60,9 @@ type NodeInfo struct {
 	EdgeCity       string
 	MachineID      string
 	MachineVersion string
-	PrivateIP      string
-	PublicIP       string
-	MemoryMB       string
 	ClientIP       string
+	ClientGeo      string
+	ClientASN      string
 	Protocol       string
 	Via            string
 	Hostname       string
@@ -58,7 +77,7 @@ const cardHTML = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Fly.io Edge Telemetry — {{.ServerRegion}}</title>
+  <title>KJTDNET-FLYIO-CDN — {{.ServerRegion}}</title>
   <style>
     :root {
       --bg: #090d16;
@@ -158,6 +177,7 @@ const cardHTML = `<!DOCTYPE html>
       align-items: center;
       gap: 0.6rem;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      flex-wrap: wrap;
     }
     .tag {
       padding: 0.2rem 0.5rem;
@@ -189,7 +209,7 @@ const cardHTML = `<!DOCTYPE html>
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 0.9rem;
       color: var(--text);
-      word-break: break-all;
+      word-break: break-word;
     }
     .footer {
       margin-top: 1.5rem;
@@ -208,7 +228,7 @@ const cardHTML = `<!DOCTYPE html>
   <main class="card">
     <div class="header">
       <div>
-        <div class="eyebrow">Fly.io Anycast Edge Node</div>
+        <div class="eyebrow">KJTDNET-FLYIO-CDN</div>
         <h1>{{.ServerCity}}</h1>
         <div class="sub">App: <strong>{{.AppName}}</strong> · {{.MemoryMB}} MB VM ({{.Arch}})</div>
       </div>
@@ -236,12 +256,12 @@ const cardHTML = `<!DOCTYPE html>
         <div class="value">{{.EdgeCity}} ({{.EdgeRegion}})</div>
       </div>
       <div class="item">
-        <div class="label">6PN Private IPv6</div>
-        <div class="value">{{.PrivateIP}}</div>
+        <div class="label">Client Geolocation</div>
+        <div class="value">{{.ClientGeo}}</div>
       </div>
       <div class="item">
-        <div class="label">Public Outbound IP</div>
-        <div class="value">{{.PublicIP}}</div>
+        <div class="label">Client ASN</div>
+        <div class="value">{{.ClientASN}}</div>
       </div>
       <div class="item">
         <div class="label">Proxy Protocol / Via</div>
@@ -275,6 +295,87 @@ func cityFor(code string) string {
 	return "Local / Unknown Region"
 }
 
+func extractClientIP(r *http.Request) string {
+	raw := strings.TrimSpace(r.Header.Get("Fly-Client-IP"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
+		if idx := strings.Index(raw, ","); idx != -1 {
+			raw = strings.TrimSpace(raw[:idx])
+		}
+	}
+	if raw == "" {
+		host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+		if err == nil {
+			raw = host
+		} else {
+			raw = strings.TrimSpace(r.RemoteAddr)
+		}
+	}
+	return strings.Trim(raw, "[]")
+}
+
+func lookupGeoAndASN(ipStr string) (geo string, asn string) {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return "Unknown", "N/A"
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return "Local / Private Network", "N/A"
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "https://ipwho.is/"+ip.String(), nil)
+	if err != nil {
+		return "Lookup Error", "N/A"
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "Lookup Unavailable", "N/A"
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Sprintf("HTTP %d", resp.StatusCode), "N/A"
+	}
+
+	var payload ipWhoResponse
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || !payload.Success {
+		return "Unavailable", "N/A"
+	}
+
+	parts := []string{}
+	if payload.City != "" {
+		parts = append(parts, payload.City)
+	}
+	if payload.Region != "" {
+		parts = append(parts, payload.Region)
+	}
+	if payload.Country != "" {
+		parts = append(parts, payload.Country)
+	}
+	if len(parts) == 0 {
+		geo = "Unknown"
+	} else {
+		geo = strings.Join(parts, ", ")
+	}
+
+	if payload.ASN.ASN > 0 {
+		org := strings.TrimSpace(payload.ASN.Org)
+		if org == "" {
+			org = strings.TrimSpace(payload.ASN.ISP)
+		}
+		if org != "" {
+			asn = fmt.Sprintf("AS%d (%s)", payload.ASN.ASN, org)
+		} else {
+			asn = fmt.Sprintf("AS%d", payload.ASN.ASN)
+		}
+	} else {
+		asn = "N/A"
+	}
+
+	return geo, asn
+}
+
 func main() {
 	tmpl := template.Must(template.New("card").Parse(cardHTML))
 
@@ -285,10 +386,8 @@ func main() {
 			edgeReg = serverReg
 		}
 
-		clientIP := r.Header.Get("Fly-Client-IP")
-		if clientIP == "" {
-			clientIP = r.RemoteAddr
-		}
+		clientIP := extractClientIP(r)
+		clientGeo, clientASN := lookupGeoAndASN(clientIP)
 
 		host, _ := os.Hostname()
 		ver := envOr("FLY_MACHINE_VERSION", "dev")
@@ -297,17 +396,16 @@ func main() {
 		}
 
 		data := NodeInfo{
-			AppName:        envOr("FLY_APP_NAME", "fly-edge-card"),
+			AppName:        envOr("FLY_APP_NAME", "kjtdnet-flyio-cdn"),
 			ServerRegion:   strings.ToUpper(serverReg),
 			ServerCity:     cityFor(serverReg),
 			EdgeRegion:     strings.ToUpper(edgeReg),
 			EdgeCity:       cityFor(edgeReg),
 			MachineID:      envOr("FLY_MACHINE_ID", "local-dev"),
 			MachineVersion: ver,
-			PrivateIP:      envOr("FLY_PRIVATE_IP", "fdaa::local"),
-			PublicIP:       envOr("FLY_PUBLIC_IP", "N/A"),
-			MemoryMB:       envOr("FLY_VM_MEMORY_MB", "256"),
 			ClientIP:       clientIP,
+			ClientGeo:      clientGeo,
+			ClientASN:      clientASN,
 			Protocol:       strings.ToUpper(envOr("X-Forwarded-Proto", r.Header.Get("X-Forwarded-Proto"))),
 			Via:            r.Header.Get("Via"),
 			Hostname:       host,
